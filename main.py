@@ -3,6 +3,7 @@ import operator
 import os
 import re
 from typing import Annotated, TypedDict
+from uuid import uuid4
 
 from dotenv import load_dotenv
 from langchain_core.indexing import InMemoryRecordManager
@@ -12,11 +13,25 @@ from langchain_tavily import TavilySearch
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, StateGraph
 
+
 # from langgraph.checkpoint.
+def custom_reducer(left: list[AnyMessage], right: list[AnyMessage]) -> list[AnyMessage]:
+    for message in right:
+        if not message.id:
+            message.id = str(uuid4())
+    merged = left.copy()
+    for message in right:
+        for i, m in enumerate(merged):
+            if m.id == message.id:
+                merged[i] = message
+                break
+        else:
+            merged.append(message)
+    return merged
 
 
 class AgentState(TypedDict):
-    messages: Annotated[list[AnyMessage], operator.add]
+    messages: Annotated[list[AnyMessage], custom_reducer]
 
 
 class Agent:
@@ -30,7 +45,9 @@ class Agent:
         )
         graph.add_edge("action", "llm")
         graph.set_entry_point("llm")
-        self.graph = graph.compile(checkpointer=checkpointer)
+        self.graph = graph.compile(
+            checkpointer=checkpointer, interrupt_before=["action"]
+        )
         self.tools = {t.name: t for t in tools}
         self.model = model.bind_tools(tools)
 
@@ -83,17 +100,26 @@ model = ChatOllama(
 )
 bot = Agent(model, [toolTavilySearch], checkpointer=memory, system=prompt)
 thread = {"configurable": {"thread_id": "1"}}
-messages = [HumanMessage(content="What is the  weather of the capital of India?")]
+messages = [
+    HumanMessage(
+        content="What is the weather of the capital of India and the capital of it's neigboring states?"
+    )
+]
 
 
-async def f():
-    async for event in bot.graph.astream_events({"messages": messages}, thread):
-        if event["event"] == "on_chat_model_stream":
-            content = event["data"]["chunk"].content
-            if content:
-                print(content, end="~", flush=True)
-
-
-asyncio.run(f())
-
-# await func()
+for event in bot.graph.stream({"messages": messages}, thread):
+    for v in event.values():
+        print(v)
+while bot.graph.get_state(thread).next:
+    print(bot.graph.get_state(thread))
+    _input = input("proceed?")
+    if _input != "y":
+        print("aborting!")
+        break
+    for event in bot.graph.stream(None, thread):
+        for v in event.values():
+            print(v)
+    # if event["event"] == "on_chat_model_stream":
+    #     content = event["data"]["chunk"].content
+    #     if content:
+    #         print(content, end="|", flush=True)

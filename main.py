@@ -1,118 +1,99 @@
+import asyncio
+import operator
 import os
 import re
+from typing import Annotated, TypedDict
 
 from dotenv import load_dotenv
-from ollama import Client
+from langchain_core.indexing import InMemoryRecordManager
+from langchain_core.messages import AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_ollama import ChatOllama
+from langchain_tavily import TavilySearch
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, StateGraph
 
-load_dotenv()
-client = Client(
-    # host="https://ollama.com",
-    # headers={"Authorization": "Bearer " + os.environ.get("OLLAMA_API_KEY")},
-)
+# from langgraph.checkpoint.
 
 
-class ChatBot:
-    def __init__(self, system=""):
-        self.model = "qwen3-coder:480b-cloud"
-        self.temperature = 0.5
-        self.max_tokens = 1024
+class AgentState(TypedDict):
+    messages: Annotated[list[AnyMessage], operator.add]
+
+
+class Agent:
+    def __init__(self, model, tools, checkpointer, system=""):
         self.system = system
-        self.messages = []
-        if self.system:
-            self.messages.append({"role": "system", "content": system})
-
-    def __call__(self, message):
-        self.messages.append({"role": "user", "content": message})
-        result = self.execute()
-        self.messages.append({"role": "assistant", "content": result})
-        return result
-
-    def execute(self):
-        response = client.chat(
-            model=self.model,
-            messages=self.messages,
-            # stream=True,
-            options={"num_predict": self.max_tokens, "temperature": self.temperature},
+        graph = StateGraph(AgentState)
+        graph.add_node("llm", self.call_llm)
+        graph.add_node("action", self.take_action)
+        graph.add_conditional_edges(
+            "llm", self.exists_action, {True: "action", False: END}
         )
-        return response.message.content
+        graph.add_edge("action", "llm")
+        graph.set_entry_point("llm")
+        self.graph = graph.compile(checkpointer=checkpointer)
+        self.tools = {t.name: t for t in tools}
+        self.model = model.bind_tools(tools)
+
+    def call_llm(self, state: AgentState):
+        messages = state["messages"]
+        if self.system:
+            messages = [SystemMessage(content=self.system)] + messages
+        message = self.model.invoke(messages)
+        return {"messages": [message]}
+
+    def take_action(self, state: AgentState):
+        tool_calls = state["messages"][-1].tool_calls
+        results = []
+        for t in tool_calls:
+            print(f"CALLING: {t}")
+            if t["name"] not in self.tools:
+                print("BAD TOOL NAME")
+                result = "invalid tool name, retry"
+            else:
+                result = self.tools[t["name"]].invoke(t["args"])
+            results.append(
+                ToolMessage(tool_call_id=t["id"], name=t["name"], content=str(result))
+            )
+        return {"messages": results}
+
+    def exists_action(self, state: AgentState):
+        return len(state["messages"][-1].tool_calls) > 0
+
+    def invoke(self, query):
+        messages = [HumanMessage(content=query)]
+        result = self.graph.invoke({"messages": messages})
+        return result["messages"][-1].content
 
 
-bot = ChatBot()
 prompt = """
-You execute in a loop of Thought, Action, WAIT, Observation.
-At the end of the loop output an Answer.
-Use Thought to describe your thoughts about the question you have been asked.
-Use Action to run one of the actions available to you - then return WAIT.
-Observation will be the result of running those actions.
+You are a smart assistant, You can use search engine to answer queries from tavily, using tavily tool.
+You are allowed to make multiple tool calls either in parallel or in sequence.
+Try reducing the number of calls as much as possible but for each call only ask for one specific thing, only make tool calls if you are absolutely sure.
+If you are not sure and want to ask a question, you are allowed to do that.
 
-Your available actions are:
-
-calculate:
-e.g. calculate: 4 * 7 / 3
-Runs a calculation and returns the number - uses Python so be sure to use floating point syntax if necessary
-
-wikipedia:
-e.g. wikipedia: Django
-Returns a summary from searching Wikipedia
-
-weather:
-e.g. weather: Delhi, India
-Returns the weather for the location
-
-Always check the weather if you have the opportunity to do so.
-
-Example session:
-
-Question: What is the capital of France?
-Thought: I should look up France on Wikipedia
-Action: wikipedia: France
-PAUSE
-
-You will be called again with this:
-
-Observation: France is a country. The capital is Paris.
-
-You then output:
-
-Answer: The capital of France is Paris
+Your final output should be verbose and readable and limited to 200 characters.
 """.strip()
 
-action_re = re.compile("^Action: (\w+): (.*)$")
+
+load_dotenv()
+memory = InMemorySaver()
+toolTavilySearch = TavilySearch(max_results=2)
+model = ChatOllama(
+    model="qwen3-coder:480b-cloud", max_tokens=1024, temperature=0, max_retries=2
+)
+bot = Agent(model, [toolTavilySearch], checkpointer=memory, system=prompt)
+thread = {"configurable": {"thread_id": "1"}}
+messages = [HumanMessage(content="What is the  weather of the capital of India?")]
 
 
-def query(question, max_turns=2):
-    bot = ChatBot(prompt)
-    next_prompt = question
-    for i in range(max_turns):
-        result = bot(next_prompt)
-        print(result)
-        actions = [action_re.match(a) for a in result.split("\n") if action_re.match(a)]
-        if actions:
-            action, action_input = actions[0].groups()
-            if action not in known_actions:
-                raise Exception("Unknown action: {}: {}".format(action, action_input))
-            print(" -- running {} {}".format(action, action_input))
-            observation = known_actions[action](action_input)
-            print("Observation:", observation)
-            next_prompt = "Observation: {}".format(observation)
-        else:
-            return
+async def f():
+    async for event in bot.graph.astream_events({"messages": messages}, thread):
+        if event["event"] == "on_chat_model_stream":
+            content = event["data"]["chunk"].content
+            if content:
+                print(content, end="~", flush=True)
 
 
-def wikipedia(query):
-    return "WIKIPEDIA DOENS'T LIKE BOTS SORRY!"
+asyncio.run(f())
 
-
-def calculate(what):
-    ## ????? sanitization
-    return eval(what)
-
-
-def weather(place):
-    if "India" in place:
-        return "bad weather, AQI 10000"
-    else:
-        return "good weather, very cool"
-
-
-known_actions = {"wikipedia": wikipedia, "calculate": calculate, "weather": weather}
+# await func()

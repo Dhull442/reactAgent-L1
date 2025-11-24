@@ -113,7 +113,7 @@ for event in bot.graph.stream({"messages": messages}, thread):
 while bot.graph.get_state(thread).next:
     print(bot.graph.get_state(thread))
     _input = input("proceed?")
-    if _input != "y":
+    if _input[0] != "y":
         print("aborting!")
         break
     for event in bot.graph.stream(None, thread):

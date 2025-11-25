@@ -1,17 +1,24 @@
-import asyncio
-import operator
-import os
-import re
-from typing import Annotated, TypedDict
+# import asyncio
+# import operator
+# import os
+# import re
+# import stat
+from typing import TypedDict
 from uuid import uuid4
 
 from dotenv import load_dotenv
-from langchain_core.indexing import InMemoryRecordManager
-from langchain_core.messages import AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AnyMessage,
+    HumanMessage,
+    SystemMessage,
+    system,
+)
 from langchain_ollama import ChatOllama
 from langchain_tavily import TavilySearch
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, StateGraph
+from markdown_pdf import MarkdownPdf, Section
+from pydantic.main import BaseModel
 
 
 # from langgraph.checkpoint.
@@ -31,95 +38,179 @@ def custom_reducer(left: list[AnyMessage], right: list[AnyMessage]) -> list[AnyM
 
 
 class AgentState(TypedDict):
-    messages: Annotated[list[AnyMessage], custom_reducer]
+    task: str
+    plan: str
+    draft: str
+    critique: str
+    content: list[str]
+    revision_number: int
+    max_revisions: int
 
 
 class Agent:
-    def __init__(self, model, tools, checkpointer, system=""):
-        self.system = system
+    def __init__(self, model, tools, checkpointer):
         graph = StateGraph(AgentState)
-        graph.add_node("llm", self.call_llm)
-        graph.add_node("action", self.take_action)
+        graph.add_node("plan", self.plan_node)
+        graph.add_node("research_plan", self.research_node)
+        graph.add_node("generate_report", self.generation_node)
+        graph.add_node("reflect", self.reflection_node)
+        graph.add_node("critique", self.critique_node)
         graph.add_conditional_edges(
-            "llm", self.exists_action, {True: "action", False: END}
+            "generate_report", self.check_revisions, {True: "reflect", False: END}
         )
-        graph.add_edge("action", "llm")
-        graph.set_entry_point("llm")
-        self.graph = graph.compile(
-            checkpointer=checkpointer, interrupt_before=["action"]
-        )
+        graph.add_edge("plan", "research_plan")
+        graph.add_edge("research_plan", "generate_report")
+        graph.add_edge("reflect", "critique")
+        graph.add_edge("critique", "generate_report")
+        graph.set_entry_point("plan")
+        self.graph = graph.compile(checkpointer=checkpointer)
         self.tools = {t.name: t for t in tools}
         self.model = model.bind_tools(tools)
 
-    def call_llm(self, state: AgentState):
-        messages = state["messages"]
-        if self.system:
-            messages = [SystemMessage(content=self.system)] + messages
-        message = self.model.invoke(messages)
-        return {"messages": [message]}
+    def plan_node(self, state: AgentState):
+        print("PLANNING...")
+        messages = [
+            SystemMessage(content=PLAN_PROMPT),
+            HumanMessage(content=state["task"]),
+        ]
+        response = self.model.invoke(messages)
+        return {"plan": response.content, "max_revisions": 2}
 
-    def take_action(self, state: AgentState):
-        tool_calls = state["messages"][-1].tool_calls
-        results = []
-        for t in tool_calls:
-            print(f"CALLING: {t}")
-            if t["name"] not in self.tools:
-                print("BAD TOOL NAME")
-                result = "invalid tool name, retry"
-            else:
-                result = self.tools[t["name"]].invoke(t["args"])
-            results.append(
-                ToolMessage(tool_call_id=t["id"], name=t["name"], content=str(result))
-            )
-        return {"messages": results}
+    def research_node(self, state: AgentState):
+        print("RESEARCHING...")
+        messages = [
+            SystemMessage(content=RESEARCH_PLAN_PROMPT),
+            HumanMessage(content=state["task"]),
+        ]
 
-    def exists_action(self, state: AgentState):
-        return len(state["messages"][-1].tool_calls) > 0
+        content = state["content"] if "content" in state else []
+        response = self.model.invoke(messages)
+        content = content + self.tool_call(response)
+        return {"content": content}
+
+    def generation_node(self, state: AgentState):
+        print("GENERATING...")
+        content = "\n\n".join(state["content"])
+        userMessage = HumanMessage(
+            content=f"Task: {state['task']}\n\nPlan: {state['plan']}\n\n"
+        )
+        systemMessage = SystemMessage(
+            content=GENERATE_REPORT_PROMPT.format(content=content)
+        )
+        messages = [
+            systemMessage,
+            userMessage,
+        ]
+        response = self.model.invoke(messages)
+        revision_number = state["revision_number"] if "revision_number" in state else 0
+        return {"draft": response.content, "revision_number": revision_number + 1}
+
+    def reflection_node(self, state: AgentState):
+        print("REFLECTING...")
+        messages = [
+            SystemMessage(content=REFLECTION_PROMPT),
+            HumanMessage(content=state["draft"]),
+        ]
+        response = self.model.invoke(messages)
+        return {"critique": response.content}
+
+    def critique_node(self, state: AgentState):
+        print("CRITIQUEING...")
+        messages = [
+            SystemMessage(content=CRITIQUE_PROMPT),
+            HumanMessage(content=state["critique"]),
+        ]
+        content = state["content"] if "content" in state else []
+        response = self.model.invoke(messages)
+        content = content + self.tool_call(response)
+        return {"content": content}
+
+    def check_revisions(self, state: AgentState):
+        print(
+            f"CHECKING REVISIONS...{state['max_revisions']}, {state['revision_number']}"
+        )
+        return state["revision_number"] < state["max_revisions"]
+
+    def invoke(self, query, thread):
+        result = self.graph.invoke({"task": query}, thread)
+        return result["draft"]
+
+    def tool_call(self, response):
+        tool_results = []
+        if hasattr(response, "tool_calls") and response.tool_calls:
+            for tool_call in response.tool_calls:
+                tool_name = tool_call["name"]
+                tool_args = tool_call["args"]
+                if "topic" in tool_args:
+                    if tool_args["topic"] not in ["general", "finance", "news"]:
+                        tool_args["topic"] = "general"
+                if tool_name in self.tools:
+                    # print(f"Calling tool {tool_name} with args {tool_args}")
+                    result = self.tools[tool_name].invoke(tool_args)
+                    if "results" in result:
+                        for r in result["results"]:
+                            if "content" in r:
+                                tool_results.append(r["content"])
+                            elif "message" in r:
+                                tool_results.append(r["message"])
+        return tool_results
+
+
+class Queries(BaseModel):
+    queries: list[str]
+
+
+class ChatAgent:
+    def __init__(self, bot: Agent):
+        self.bot = bot
+        self.thread = {"configurable": {"thread_id": str(uuid4())}}
 
     def invoke(self, query):
-        messages = [HumanMessage(content=query)]
-        result = self.graph.invoke({"messages": messages})
-        return result["messages"][-1].content
+        return self.bot.invoke(query, self.thread)
 
 
-prompt = """
-You are a smart assistant, You can use search engine to answer queries from tavily, using tavily tool.
-You are allowed to make multiple tool calls either in parallel or in sequence.
-Try reducing the number of calls as much as possible but for each call only ask for one specific thing, only make tool calls if you are absolutely sure.
-If you are not sure and want to ask a question, you are allowed to do that.
+PLAN_PROMPT = """
+You are an expert writer tasked with writing a high level outline of an essay.
+Write an outline for the user provided topic, The outline should contain the structure and topic headlines without containing any actual material.
+Give a structured outline along with any relevant notes or instructions.
+You don't call any tool. You just generate the outline.
+"""
+RESEARCH_PLAN_PROMPT = """
+You are an expert researcher tasked with finding relevant information for writing an essay on the user provided topic.
+Generate a list of maximum 3 search tool calls that will gather all the relevant information required.
+Keep the topic of the tool call one of these three general, finance or news.
+"""
+GENERATE_REPORT_PROMPT = """
+You are an essay assistant tasked with generating an essay on the user provided topic.
+Use the high level outline of the essay to generate the essay and the relevant information gathered from the search queries, to create a well structured and informed essay.
+The essay must have technical depth and use simple language. The sentences should not be long and complex.
+The audience for this essay is a undergraduate student. Here is the relevant information below.
+Don't generate any tool calls, only generate essay with formatting in html.
 
-Your final output should be verbose and readable and limited to 200 characters.
-""".strip()
+---
 
+{content}
 
+Output should be a well structured and informative essay.
+"""
+REFLECTION_PROMPT = """
+You are a professor at University of California, Berkeley grading the generated essay.
+Generate critique and recommendations for improvement.
+Provide detailed recommendation for improvement including word flow, sentence length, essay structure and content depth.
+"""
+CRITIQUE_PROMPT = """You are a researcher charged with providing information that can \
+be used when making any requested revisions (as outlined below). \
+Generate a list of search queries that will gather any relevant information. Only generate 3 search tool calls max."""
 load_dotenv()
 memory = InMemorySaver()
 toolTavilySearch = TavilySearch(max_results=2)
 model = ChatOllama(
-    model="qwen3-coder:480b-cloud", max_tokens=1024, temperature=0, max_retries=2
+    model="gpt-oss:20b-cloud", max_tokens=1024, temperature=0.1, max_retries=2
 )
-bot = Agent(model, [toolTavilySearch], checkpointer=memory, system=prompt)
-thread = {"configurable": {"thread_id": "1"}}
-messages = [
-    HumanMessage(
-        content="What is the weather of the capital of India and the capital of it's neigboring states?"
-    )
-]
+bot = Agent(model, [toolTavilySearch], checkpointer=memory)
 
-
-for event in bot.graph.stream({"messages": messages}, thread):
-    for v in event.values():
-        print(v)
-while bot.graph.get_state(thread).next:
-    print(bot.graph.get_state(thread))
-    _input = input("proceed?")
-    if _input[0] != "y":
-        print("aborting!")
-        break
-    for event in bot.graph.stream(None, thread):
-        for v in event.values():
-            print(v)
-    # if event["event"] == "on_chat_model_stream":
-    #     content = event["data"]["chunk"].content
-    #     if content:
-    #         print(content, end="|", flush=True)
+chat = ChatAgent(bot)
+file_content = chat.invoke("delhi pollution rise in the last century")
+file_name = "report.html"
+with open(file_name, "w", encoding="utf-8") as file:
+    file.write(file_content)
